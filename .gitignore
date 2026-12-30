@@ -4,5 +4,16 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+.env
+.env.*
 !.env.example
+
+# Local helper scripts, backups & scratch artifacts (never commit or deploy)
+*.py
+*.bak
+*.tmp
+BACKUP_METADATA.json
+BACKUP_SUMMARY.md
+scratch/
+.antigravity/
+.vscode/

@@ -1,0 +1,1619 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Firebase Project: jobs-1015c)
+// ===============================================================
+//
+// This Cloud Firestore database is shared by two applications:
+//   1. Spread One Public Web App (unauthenticated visitors: request.auth == null)
+//      - Public browsing, posting, commenting, liking/appreciating, Q&A,
+//        job applications, pending job/community/startup submissions,
+//        PIN-verified owner mutations via write-once `_pin_verify/{nonce}` receipts,
+//        and passcode recovery requests.
+//   2. Founder Recruiter CRM / Founder Console (authenticated staff: request.auth != null)
+//      - Staff/founders authenticate via Firebase Auth (Google Sign-In & Email/Password).
+//      - IMPORTANT: `isAuthenticated()` checks `request.auth != null` without requiring
+//        `email_verified == true` or custom claims so all existing CRM recruiters retain
+//        uninterrupted access.
+//      - SECURITY RECOMMENDATION: Disable public self-signup (Email/Password open
+//        registration / unrestricted Google Sign-In) in Firebase Console -> Authentication,
+//        or restrict CRM access with Firebase Auth custom claims / staff allowlist.
+//
+// Private PIN Architecture (Startup Communities & Startup Journeys):
+//   - New `startup_communities/{commId}` and `startup_journeys/{startupId}` documents
+//     NEVER store `securityPin` on the publicly readable document.
+//   - Instead, creation atomically writes a sibling private credential document at
+//     `_private/auth` (`allow read: if isAuthenticated();`) storing:
+//       - pinHash: string (32..64, Base64 SHA-256 of trimmed UTF-8 PIN)
+//       - phone: string | null (optional, <= 40)
+//       - email: string | null (optional, valid email)
+//       - createdAt: timestamp | number | string (required)
+//   - On `startup_communities`, `phone` and `email` are also kept off the public document
+//     and stored in `_private/auth`. On `startup_journeys`, `phone` and `email` remain on
+//     the public document because "Be an Investor / Partner" intentionally displays founder
+//     contact details.
+//   - Protected public mutations (editing media/need, creating community/journey posts,
+//     incrementing `eventCount`/`updatesCount`) require an atomic batch write that creates
+//     a write-once, unreadable verification receipt at `_pin_verify/{nonce}`:
+//       - pinHash: string (32..64, verified server-side against `_private/auth.data.pinHash`
+//                  or legacy parent `securityPin`/`pin` via `hashing.sha256(...).toBase64()`)
+//       - action: string (in ['edit_media', 'create_post'])
+//       - targetId: string (1..120; commId/startupId for edit_media, postId for create_post)
+//       - createdAt: timestamp | number | string (required)
+//     And passes `_verifyNonce: nonce` on the target document write.
+//
+// ---------------------------------------------------------------
+// Public Read / Controlled Public Write Collections (9 + 3 subcollections)
+// ---------------------------------------------------------------
+//
+// 1. Collection: home_posts/{postId}
+//    Fields:
+//      - authorName: string (required, 1..120, immutable for public)
+//      - authorTitle: string | null (optional, <= 250, immutable for public)
+//      - content: string (required, <= 25000, immutable for public)
+//      - imageUrl: string | null (optional, <= 900000 for canvas JPEG base64, immutable for public)
+//      - timestamp: string | timestamp | number (required, immutable for public)
+//      - createdAt: string | timestamp | number | null (optional, immutable for public)
+//      - appreciations: number (optional, == 0 on create; 0..1000000, strict +/-1 on public update)
+//      - appreciatedBy: list (optional, size 0 on create; <= 5000, size delta <= 1 on public update)
+//      - comments: list (optional, size 0 on create; <= 500, delta 0..1 non-shrinking on public update)
+//      - jobId, crmJobId, title, location, salary, experience, postedBy, recruiterId, source:
+//        optional string | null (<= 300, job-sync metadata, immutable for public)
+//
+// 2. Collection: community_posts/{postId}
+//    Fields:
+//      - name: string (required, 1..120, immutable for public)
+//      - question: string | null (optional, <= 5000, immutable for public)
+//      - content: string | null (optional, <= 5000, immutable for public)
+//      - title: string | null (optional, <= 300, immutable for public)
+//      - category: string | null (optional, <= 80, immutable for public)
+//      - postType: string | null (optional, <= 40, immutable for public)
+//      - authorRole, postedBy: string | null (optional, <= 120, immutable for public)
+//      - status: string | null (optional, in ['open', 'active', 'pending'] on public create, immutable)
+//      - createdAt: number | timestamp | string | null (optional, immutable for public)
+//      - cofounderData: map | null (optional: { company, project, type, lookingFor, location })
+//      - companyName, building, cofounderRole, lookingFor, location: string | null (optional)
+//      - isCofounder: bool | null (optional)
+//      - helpfulCount, upvotesCount: number (optional, 0..1000000, strict +/-1 on public update)
+//      - commentsCount: number (optional, 0..1000000, delta 0..1 on public update)
+//      - comments, answers: list (optional, <= 500, delta 0..1 non-shrinking on public update)
+//
+// 3. Collection: founder_job_portal_jobs_v1/{jobId}
+//    Fields:
+//      - title: string (required, 1..200)
+//      - company: string (required, 1..200)
+//      - description: string | null (optional, <= 15000)
+//      - status: string (required == 'pending' on public create; CRM-only updates)
+//      - email, website, recruiterName, recruiterDesignation, industry, jobType, type,
+//        workMode, location, role, experience, exp, openings, salary, lastDate, skills,
+//        qualification, perks, applyLink, externalApplyUrl, screeningQuestions, durationDays,
+//        expiresAt, createdAt (validated optional fields; CRM-only fields blocked on public create)
+//
+// 4. Collection: startup_posts/{postId}
+//    - Public read; CRM/staff-only create, update, and delete.
+//
+// 5. Collection: startup_likes/{postId}
+//    Fields:
+//      - count: number (required, 0..1 on create; 0..1000000, strict +/-1 on public update)
+//    Subcollection: startup_likes/{postId}/users/{userId}
+//      - get: public; list: authenticated CRM only (blocks user enumeration)
+//      - create: staff OR valid public create with userId == doc ID
+//      - delete: staff OR atomic batch decrement of parent startup_likes/{postId}.count by -1
+//      - Fields: userId (required, 1..120 == doc ID), createdAt (optional timestamp/string/number)
+//
+// 6. Collection: startup_comments/{postId}
+//    Fields:
+//      - comments: list (required, <= 1 on public create; <= 500, delta 0..1 non-shrinking on update)
+//
+// 7. Collection: startup_communities/{commId}
+//    Fields (public document):
+//      - name: string (required, 1..150, immutable for public)
+//      - status: string (required == 'pending' on public create, immutable for public)
+//      - logo, coverImage: string | null (optional, <= 900000, PIN-verified edit_media only)
+//      - coverPosition: string | null (optional, <= 64, PIN-verified edit_media only)
+//      - memberCount: number (optional, 0..1 on create; 0..10000000, strict +/-1 follow/unfollow)
+//      - eventCount: number (optional, 0 on create; 1..1000000, strict +1 with PIN create_post)
+//      - updatedAt: string | timestamp | number | null (optional, PIN-verified update only)
+//      - _verifyNonce: string (12..80, write-once receipt ID on PIN-verified updates)
+//      - description, city, state, country, postalCode, pin, ownerId, createdAt (immutable)
+//      - securityPin, phone, email: BLOCKED on public create (stored in _private/auth instead)
+//    Subcollection: startup_communities/{commId}/_private/{docId}
+//      - read, update, delete: authenticated CRM only
+//      - create: staff OR atomic `auth` doc created in same batch as new community
+//    Subcollection: startup_communities/{commId}/_pin_verify/{nonce}
+//      - read, update, delete: denied (false)
+//      - create: write-once blind receipt verifying pinHash against `_private/auth` or legacy PIN
+//
+// 8. Collection: startup_communities_v1/{commId}
+//    Fields:
+//      - name: string (required, 1..150)
+//      - status: string (required == 'pending' on public create; CRM-only updates)
+//      - category, createdAt, description, founderEmail, founderName, id, logoUrl,
+//        membersCount, posts, postsCount (optional validated fields)
+//
+// 9. Collection: startup_community_posts/{postId}
+//    Fields:
+//      - communityId: string (required, 1..120, immutable for public)
+//      - _verifyNonce: string (required on public create, 12..80, verified against community
+//                      `_pin_verify/{nonce}` with action == 'create_post' & targetId == postId;
+//                      immutable on update)
+//      - content: string (required, <= 10000, immutable for public)
+//      - authorName, authorTitle, createdAt, hasEventCard, imageUrl, eventTitle,
+//        eventLocation, eventDate, eventImage (optional validated, immutable for public)
+//      - helpfulCount: number (optional, 0 on create; 0..1000000, strict +/-1 on public update)
+//      - commentCount: number (optional, 0 on create; 0..1000000, delta 0..1 on public update)
+//      - comments: list (optional, size 0 on create; <= 500, delta 0..1 non-shrinking on update)
+//
+// ---------------------------------------------------------------
+// Private PII / Candidate Applications / Feedback / Access Requests (8 collections)
+// Public CREATE-only (validated); Authenticated CRM FULL access (read/create/update/delete)
+// ---------------------------------------------------------------
+//
+// 10. job_applications/{appId}
+// 11. founder_job_applications/{appId}
+// 12. applicants/{applicantId}
+// 13. applications/{appId}
+// 14. founder_job_portal_applications_v1/{appId}
+// 15. founder_job_portal_candidates_v1/{candId}
+// 16. founder_feedback/{feedbackId}
+// 17. access_requests/{reqId}
+//
+// ---------------------------------------------------------------
+// Internal Staff Configuration (1 collection)
+// Authenticated CRM ONLY (read/write)
+// ---------------------------------------------------------------
+//
+// 18. system_settings/{docId} (e.g., global_config: teamRecruiters, adminProfile,
+//     pendingRegistrations, companyName, companyLogo, adminCompanyName, adminCompanyLogo)
+//
+// ---------------------------------------------------------------
+// Discover Startups & Startup Journeys (3 collections + 2 subcollections)
+// Public Read / Validated Public Write; Authenticated CRM FULL access
+// ---------------------------------------------------------------
+//
+// 19. Collection: startup_journeys/{startupId}
+//     Fields (public document):
+//       - name: string (required, 1..150, immutable for public)
+//       - logo, coverImage: string | null (optional, <= 900000, PIN-verified edit_media only)
+//       - location: string (required, 1..150, immutable for public)
+//       - stage: string (required, 1..60, immutable for public)
+//       - website: string | null (optional, <= 300, immutable for public)
+//       - problem: string (required, 1..1000, immutable for public)
+//       - teamSize: string | null (optional, <= 60, immutable for public)
+//       - traction: string | null (optional, <= 120, immutable for public)
+//       - isFundraising: bool | null (optional, immutable for public)
+//       - fundraisingTarget: string | null (optional, <= 120, immutable for public)
+//       - fundAllocation: string | null (optional, <= 300, immutable for public)
+//       - currentNeed: string | null (optional, <= 500, PIN-verified edit_media only)
+//       - phone: string (required, 6..40, immutable for public; intentionally public for investors)
+//       - email: string (required, valid email, immutable for public; intentionally public)
+//       - founderHandle: string (required, 2..40, immutable for public)
+//       - securityPin: BLOCKED on public create (stored hashed in _private/auth instead)
+//       - ownerId: string | null (optional, <= 120, immutable for public)
+//       - followersCount: number (optional, 0..1 on create; 0..1000000, strict +/-1 follow/unfollow)
+//       - followedBy: list (optional, <= 10 on create; <= 5000, size delta <= 1 on follow/unfollow)
+//       - updatesCount: number (optional, 0 on create; 1..100000, strict +1 with PIN create_post)
+//       - status: string (required == 'pending' on public create, immutable for public; CRM approves)
+//       - createdAt: timestamp | number | string (required, immutable for public)
+//       - updatedAt: timestamp | number | string | null (optional)
+//       - _verifyNonce: string (12..80, write-once receipt ID on PIN-verified updates)
+//     Subcollection: startup_journeys/{startupId}/_private/{docId}
+//       - read, update, delete: authenticated CRM only
+//       - create: staff OR atomic `auth` doc created in same batch as new startup journey
+//     Subcollection: startup_journeys/{startupId}/_pin_verify/{nonce}
+//       - read, update, delete: denied (false)
+//       - create: write-once blind receipt verifying pinHash against `_private/auth` or legacy PIN
+//
+// 20. Collection: startup_journey_posts/{postId}
+//     Fields:
+//       - startupId: string (required, 1..120, immutable for public)
+//       - _verifyNonce: string (required on public create, 12..80, verified against journey
+//                       `_pin_verify/{nonce}` with action == 'create_post' & targetId == postId;
+//                       immutable on update)
+//       - startupName: string (required, 1..150, immutable for public)
+//       - startupLogo: string | null (optional, <= 900000, immutable for public)
+//       - startupLocation: string | null (optional, <= 150, immutable for public)
+//       - startupStage: string | null (optional, <= 60, immutable for public)
+//       - founderHandle, authorHandle: string (required, 2..40, immutable for public)
+//       - category, customLabel: string | null (optional, <= 40, immutable for public)
+//       - content: string (required, 1..10000, immutable for public)
+//       - imageUrl: string | null (optional, <= 900000, immutable for public)
+//       - likesCount: number (optional, 0 on create; 0..1000000, strict +/-1 on public update)
+//       - likedBy: list (optional, size 0 on create; <= 5000, size delta <= 1 on public update)
+//       - commentCount: number (optional, 0 on create; 0..100000, delta 0..1 on public update)
+//       - comments: list (optional, size 0 on create; <= 500, delta 0..1 non-shrinking on update)
+//       - createdAt: timestamp | number | string (required, immutable for public)
+//
+// 21. Collection: startup_journey_notifications/{notifId}
+//     Fields:
+//       - recipientHandle, actorHandle: string (required, 2..40, immutable for public)
+//       - type: string (required, in ['like', 'comment', 'reply'], immutable for public)
+//       - startupId, postId: string (required, 1..120, immutable for public)
+//       - startupName: string (required, 1..150, immutable for public)
+//       - snippet: string | null (optional, <= 240, immutable for public)
+//       - read: bool (required == false on public create; bool, public-updatable)
+//       - createdAt: timestamp | number | string (required, immutable for public)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & Ownership Helper Functions
+    // ===============================================================
+
+    // Authenticated Founder Recruiter CRM staff / founder.
+    // Preserved as `request.auth != null` so no existing CRM recruiter is locked out.
+    // RECOMMENDATION: Disable open self-signup in Firebase Console -> Authentication
+    // (or migrate CRM staff to Firebase Auth custom claims) so arbitrary users cannot
+    // register Firebase Auth accounts against this project.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // ===============================================================
+    // Schema & Type Validation Helper Functions
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(data, field, minLen, maxLen) {
+      return field in data &&
+             data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    function isOptionalNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNullableStringOrNumber(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is number ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNullableBool(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is bool;
+    }
+
+    function isOptionalNullableNumberRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 160 &&
+             email.matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+    }
+
+    function isOptionalNullableEmail(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() == 0) ||
+             isValidEmail(data[field]);
+    }
+
+    function isValidTimestampValue(val) {
+      return val is timestamp ||
+             val is number ||
+             (val is string && val.size() <= 64);
+    }
+
+    function isOptionalTimestampField(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidTimestampValue(data[field]);
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Safe sanity validator for authenticated CRM staff mutations
+    // Prevents pathological empty/flooded maps while preserving full CRM schema flexibility
+    function isValidStaffDoc(data) {
+      return data is map && data.size() > 0 && data.size() <= 200;
+    }
+
+    // ===============================================================
+    // Server-Enforced PIN Hash & Atomic Receipt Verification Helpers
+    // ===============================================================
+
+    // Normalize Standard Base64 (+, /, =) and Base64URL (-, _, optional =)
+    // so client JS `btoa(String.fromCharCode(...sha256Bytes))` matches CEL
+    // `hashing.sha256(str.toUtf8()).toBase64()` regardless of RFC 4648 variant/padding.
+    function normalizeBase64Hash(h) {
+      return h.replace('\\+', '-').replace('/', '_').replace('=', '');
+    }
+
+    function matchesRawPinHash(rawPin, pinHash) {
+      return rawPin is string &&
+             rawPin.trim().size() > 0 &&
+             pinHash is string &&
+             pinHash.matches('^[A-Za-z0-9+/_-]{43}=?$') &&
+             normalizeBase64Hash(pinHash) ==
+             normalizeBase64Hash(hashing.sha256(rawPin.trim().toUtf8()).toBase64());
+    }
+
+    function matchesStoredPinHash(authData, pinHash) {
+      return authData is map &&
+             'pinHash' in authData &&
+             authData.pinHash is string &&
+             authData.pinHash.size() >= 32 &&
+             authData.pinHash.size() <= 64 &&
+             pinHash == authData.pinHash;
+    }
+
+    function matchesLegacyCommunityPin(parentData, pinHash) {
+      return ('securityPin' in parentData &&
+              parentData.securityPin is string &&
+              parentData.securityPin.trim().size() > 0)
+        ? matchesRawPinHash(parentData.securityPin, pinHash)
+        : (('securityPin' in parentData && parentData.securityPin is int)
+            ? matchesRawPinHash(string(parentData.securityPin), pinHash)
+            : (('pin' in parentData &&
+                parentData.pin is string &&
+                parentData.pin.trim().size() > 0)
+                ? matchesRawPinHash(parentData.pin, pinHash)
+                : ('pin' in parentData &&
+                   parentData.pin is int &&
+                   matchesRawPinHash(string(parentData.pin), pinHash))));
+    }
+
+    function matchesCommunityPinHash(commId, pinHash) {
+      return exists(/databases/$(database)/documents/startup_communities/$(commId)) && (
+        exists(/databases/$(database)/documents/startup_communities/$(commId)/_private/auth)
+          ? matchesStoredPinHash(
+              get(/databases/$(database)/documents/startup_communities/$(commId)/_private/auth).data,
+              pinHash
+            )
+          : matchesLegacyCommunityPin(
+              get(/databases/$(database)/documents/startup_communities/$(commId)).data,
+              pinHash
+            )
+      );
+    }
+
+    function matchesLegacyStartupJourneyPin(parentData, pinHash) {
+      return ('securityPin' in parentData &&
+              parentData.securityPin is string &&
+              parentData.securityPin.trim().size() > 0)
+        ? matchesRawPinHash(parentData.securityPin, pinHash)
+        : ('securityPin' in parentData &&
+           parentData.securityPin is int &&
+           matchesRawPinHash(string(parentData.securityPin), pinHash));
+    }
+
+    function matchesStartupJourneyPinHash(startupId, pinHash) {
+      return exists(/databases/$(database)/documents/startup_journeys/$(startupId)) && (
+        exists(/databases/$(database)/documents/startup_journeys/$(startupId)/_private/auth)
+          ? matchesStoredPinHash(
+              get(/databases/$(database)/documents/startup_journeys/$(startupId)/_private/auth).data,
+              pinHash
+            )
+          : matchesLegacyStartupJourneyPin(
+              get(/databases/$(database)/documents/startup_journeys/$(startupId)).data,
+              pinHash
+            )
+      );
+    }
+
+    function isMatchingPinReceipt(receiptData, expectedAction, checkTargetId, expectedTargetId) {
+      return receiptData is map &&
+             'action' in receiptData &&
+             receiptData.action == expectedAction &&
+             (!checkTargetId ||
+              ('targetId' in receiptData && receiptData.targetId == expectedTargetId));
+    }
+
+    function hasValidCommunityPinReceipt(commId, nonce, expectedAction, checkTargetId, expectedTargetId) {
+      return nonce is string &&
+             nonce.size() >= 12 &&
+             nonce.size() <= 80 &&
+             !exists(/databases/$(database)/documents/startup_communities/$(commId)/_pin_verify/$(nonce)) &&
+             existsAfter(/databases/$(database)/documents/startup_communities/$(commId)/_pin_verify/$(nonce)) &&
+             isMatchingPinReceipt(
+               getAfter(/databases/$(database)/documents/startup_communities/$(commId)/_pin_verify/$(nonce)).data,
+               expectedAction,
+               checkTargetId,
+               expectedTargetId
+             );
+    }
+
+    function hasValidStartupJourneyPinReceipt(startupId, nonce, expectedAction, checkTargetId, expectedTargetId) {
+      return nonce is string &&
+             nonce.size() >= 12 &&
+             nonce.size() <= 80 &&
+             !exists(/databases/$(database)/documents/startup_journeys/$(startupId)/_pin_verify/$(nonce)) &&
+             existsAfter(/databases/$(database)/documents/startup_journeys/$(startupId)/_pin_verify/$(nonce)) &&
+             isMatchingPinReceipt(
+               getAfter(/databases/$(database)/documents/startup_journeys/$(startupId)/_pin_verify/$(nonce)).data,
+               expectedAction,
+               checkTargetId,
+               expectedTargetId
+             );
+    }
+
+    // ===============================================================
+    // Public Comments & Atomic Like Helpers
+    // ===============================================================
+
+    // Validate the newly appended comment entry in public comment lists
+    function isValidCommentItem(item) {
+      return item is map &&
+             item.keys().hasOnly([
+               'id', 'name', 'text', 'timestamp', 'createdAt',
+               'replies', 'helpfulCount', 'author', 'authorName', 'userId'
+             ]) &&
+             isOptionalNullableStringOrNumber(item, 'id', 120) &&
+             isOptionalNullableString(item, 'name', 150) &&
+             isOptionalNullableString(item, 'author', 150) &&
+             isOptionalNullableString(item, 'authorName', 150) &&
+             isOptionalNullableString(item, 'userId', 120) &&
+             isOptionalNullableString(item, 'text', 5000) &&
+             isOptionalTimestampField(item, 'timestamp') &&
+             isOptionalTimestampField(item, 'createdAt') &&
+             isOptionalNullableNumberRange(item, 'helpfulCount', 0, 1000000) &&
+             (!('replies' in item) || item.replies == null || isValidList(item.replies, 200));
+    }
+
+    // Guard against public comment wiping, bulk injection, and oversized newly appended items
+    function isValidPublicCommentsUpdate(newComments, oldDoc) {
+      let oldSize = ('comments' in oldDoc && oldDoc.comments is list) ? oldDoc.comments.size() : 0;
+      return isValidList(newComments, 500) &&
+             newComments.size() >= oldSize &&
+             newComments.size() <= oldSize + 1 &&
+             (newComments.size() == 0 ||
+              (newComments.size() == oldSize
+                ? (newComments[newComments.size() - 1] is map && newComments[newComments.size() - 1].size() <= 15)
+                : isValidCommentItem(newComments[newComments.size() - 1])));
+    }
+
+    // Verify atomic -1 decrement on parent startup_likes/{postId} when deleting a user like doc
+    function isValidStartupLikeDecrement(beforeData, afterData) {
+      return 'count' in beforeData && beforeData.count is number &&
+             'count' in afterData && afterData.count is number &&
+             afterData.count >= 0 &&
+             afterData.count == beforeData.count - 1;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // 1. home_posts
+    function isValidPublicHomePostCreate(data) {
+      return hasOnlyAllowedFields([
+               'authorName', 'authorTitle', 'content', 'imageUrl', 'timestamp',
+               'createdAt', 'appreciations', 'appreciatedBy', 'comments',
+               'jobId', 'crmJobId', 'title', 'location', 'salary',
+               'experience', 'postedBy', 'recruiterId', 'source'
+             ]) &&
+             hasRequiredFields(['authorName', 'content', 'timestamp']) &&
+             validStringLength(data, 'authorName', 1, 120) &&
+             isOptionalNullableString(data, 'authorTitle', 250) &&
+             validStringLength(data, 'content', 0, 25000) &&
+             isOptionalNullableString(data, 'imageUrl', 900000) &&
+             (data.content.size() > 0 ||
+              ('imageUrl' in data && data.imageUrl is string && data.imageUrl.size() > 0)) &&
+             isValidTimestampValue(data.timestamp) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             (!('appreciations' in data) || (data.appreciations is number && data.appreciations == 0)) &&
+             (!('appreciatedBy' in data) || (data.appreciatedBy is list && data.appreciatedBy.size() == 0)) &&
+             (!('comments' in data) || (data.comments is list && data.comments.size() == 0)) &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'crmJobId', 120) &&
+             isOptionalNullableString(data, 'title', 300) &&
+             isOptionalNullableString(data, 'location', 200) &&
+             isOptionalNullableString(data, 'salary', 150) &&
+             isOptionalNullableString(data, 'experience', 150) &&
+             isOptionalNullableString(data, 'postedBy', 150) &&
+             isOptionalNullableString(data, 'recruiterId', 150) &&
+             isOptionalNullableString(data, 'source', 100);
+    }
+
+    function isValidPublicHomePostUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      let oldAppreciations = ('appreciations' in resource.data && resource.data.appreciations is number)
+        ? resource.data.appreciations
+        : 0;
+      let oldAppreciatedBySize = ('appreciatedBy' in resource.data && resource.data.appreciatedBy is list)
+        ? resource.data.appreciatedBy.size()
+        : 0;
+      return affected.hasOnly(['appreciations', 'appreciatedBy', 'comments']) &&
+             areImmutableFieldsUnchanged([
+               'authorName', 'authorTitle', 'content', 'imageUrl',
+               'timestamp', 'createdAt', 'jobId', 'crmJobId', 'title',
+               'location', 'salary', 'experience', 'postedBy', 'recruiterId', 'source'
+             ]) &&
+             (!affected.hasAny(['appreciations']) ||
+              ('appreciations' in data && data.appreciations is number &&
+               data.appreciations >= 0 && data.appreciations <= 1000000 &&
+               math.abs(data.appreciations - oldAppreciations) == 1)) &&
+             (!affected.hasAny(['appreciatedBy']) ||
+              ('appreciatedBy' in data && isValidList(data.appreciatedBy, 5000) &&
+               math.abs(data.appreciatedBy.size() - oldAppreciatedBySize) <= 1 &&
+               (data.appreciatedBy.size() == 0 ||
+                (data.appreciatedBy[data.appreciatedBy.size() - 1] is string &&
+                 data.appreciatedBy[data.appreciatedBy.size() - 1].size() >= 1 &&
+                 data.appreciatedBy[data.appreciatedBy.size() - 1].size() <= 120)))) &&
+             (!affected.hasAny(['comments']) ||
+              ('comments' in data && isValidPublicCommentsUpdate(data.comments, resource.data)));
+    }
+
+    // 2. community_posts
+    function isValidCofounderDataMap(cf) {
+      return cf is map &&
+             cf.keys().hasOnly(['company', 'project', 'type', 'lookingFor', 'location']) &&
+             isOptionalNullableString(cf, 'company', 200) &&
+             isOptionalNullableString(cf, 'project', 1000) &&
+             isOptionalNullableString(cf, 'type', 150) &&
+             isOptionalNullableString(cf, 'lookingFor', 2000) &&
+             isOptionalNullableString(cf, 'location', 200);
+    }
+
+    function isValidPublicCommunityPostCreate(data) {
+      return hasOnlyAllowedFields([
+               'name', 'question', 'content', 'title', 'category', 'postType',
+               'authorRole', 'postedBy', 'status', 'createdAt',
+               'helpfulCount', 'upvotesCount', 'commentsCount', 'comments', 'answers',
+               'cofounderData', 'companyName', 'building', 'cofounderRole',
+               'lookingFor', 'location', 'isCofounder'
+             ]) &&
+             hasRequiredFields(['name']) &&
+             validStringLength(data, 'name', 1, 120) &&
+             isOptionalNullableString(data, 'question', 5000) &&
+             isOptionalNullableString(data, 'content', 5000) &&
+             (('question' in data && data.question is string && data.question.size() > 0) ||
+              ('content' in data && data.content is string && data.content.size() > 0)) &&
+             isOptionalNullableString(data, 'title', 300) &&
+             isOptionalNullableString(data, 'category', 80) &&
+             isOptionalNullableString(data, 'postType', 40) &&
+             isOptionalNullableString(data, 'authorRole', 120) &&
+             isOptionalNullableString(data, 'postedBy', 120) &&
+             (!('status' in data) || data.status == null || data.status in ['open', 'active', 'pending']) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             (!('helpfulCount' in data) || (data.helpfulCount is number && data.helpfulCount == 0)) &&
+             (!('upvotesCount' in data) || (data.upvotesCount is number && data.upvotesCount == 0)) &&
+             (!('commentsCount' in data) || (data.commentsCount is number && data.commentsCount == 0)) &&
+             (!('comments' in data) || (data.comments is list && data.comments.size() == 0)) &&
+             (!('answers' in data) || (data.answers is list && data.answers.size() == 0)) &&
+             (!('cofounderData' in data) || data.cofounderData == null || isValidCofounderDataMap(data.cofounderData)) &&
+             isOptionalNullableString(data, 'companyName', 200) &&
+             isOptionalNullableString(data, 'building', 1000) &&
+             isOptionalNullableString(data, 'cofounderRole', 150) &&
+             isOptionalNullableString(data, 'lookingFor', 2000) &&
+             isOptionalNullableString(data, 'location', 200) &&
+             isOptionalNullableBool(data, 'isCofounder');
+    }
+
+    function isValidPublicCommunityPostUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      let oldHelpful = ('helpfulCount' in resource.data && resource.data.helpfulCount is number)
+        ? resource.data.helpfulCount
+        : 0;
+      let oldUpvotes = ('upvotesCount' in resource.data && resource.data.upvotesCount is number)
+        ? resource.data.upvotesCount
+        : 0;
+      let oldCommentsCount = ('commentsCount' in resource.data && resource.data.commentsCount is number)
+        ? resource.data.commentsCount
+        : 0;
+      let oldAnswersSize = ('answers' in resource.data && resource.data.answers is list)
+        ? resource.data.answers.size()
+        : 0;
+      return affected.hasOnly(['helpfulCount', 'comments', 'commentsCount', 'answers', 'upvotesCount']) &&
+             areImmutableFieldsUnchanged([
+               'name', 'question', 'content', 'title', 'category',
+               'postType', 'authorRole', 'postedBy', 'createdAt', 'status',
+               'cofounderData', 'companyName', 'building', 'cofounderRole',
+               'lookingFor', 'location', 'isCofounder'
+             ]) &&
+             (!affected.hasAny(['helpfulCount']) ||
+              ('helpfulCount' in data && data.helpfulCount is number &&
+               data.helpfulCount >= 0 && data.helpfulCount <= 1000000 &&
+               math.abs(data.helpfulCount - oldHelpful) == 1)) &&
+             (!affected.hasAny(['upvotesCount']) ||
+              ('upvotesCount' in data && data.upvotesCount is number &&
+               data.upvotesCount >= 0 && data.upvotesCount <= 1000000 &&
+               math.abs(data.upvotesCount - oldUpvotes) == 1)) &&
+             (!affected.hasAny(['commentsCount']) ||
+              ('commentsCount' in data && data.commentsCount is number &&
+               data.commentsCount >= 0 && data.commentsCount <= 1000000 &&
+               data.commentsCount >= oldCommentsCount &&
+               data.commentsCount <= oldCommentsCount + 1)) &&
+             (!affected.hasAny(['comments']) ||
+              ('comments' in data && isValidPublicCommentsUpdate(data.comments, resource.data))) &&
+             (!affected.hasAny(['answers']) ||
+              ('answers' in data && isValidList(data.answers, 500) &&
+               data.answers.size() >= oldAnswersSize &&
+               data.answers.size() <= oldAnswersSize + 1));
+    }
+
+    // 3. founder_job_portal_jobs_v1
+    function isValidPublicJobCreate(data) {
+      return hasOnlyAllowedFields([
+               'title', 'company', 'industry', 'email', 'website',
+               'recruiterName', 'recruiterDesignation', 'jobType', 'type',
+               'workMode', 'location', 'role', 'experience', 'exp',
+               'openings', 'salary', 'lastDate', 'skills', 'qualification',
+               'description', 'perks', 'applyLink', 'externalApplyUrl',
+               'screeningQuestions', 'durationDays', 'expiresAt',
+               'status', 'createdAt'
+             ]) &&
+             hasRequiredFields(['title', 'company', 'status']) &&
+             data.status == 'pending' &&
+             validStringLength(data, 'title', 1, 200) &&
+             validStringLength(data, 'company', 1, 200) &&
+             isOptionalNullableString(data, 'description', 15000) &&
+             isOptionalNullableEmail(data, 'email') &&
+             isOptionalNullableString(data, 'industry', 120) &&
+             isOptionalNullableString(data, 'website', 500) &&
+             isOptionalNullableString(data, 'recruiterName', 150) &&
+             isOptionalNullableString(data, 'recruiterDesignation', 150) &&
+             isOptionalNullableString(data, 'jobType', 80) &&
+             isOptionalNullableString(data, 'type', 80) &&
+             isOptionalNullableString(data, 'workMode', 80) &&
+             isOptionalNullableString(data, 'location', 200) &&
+             isOptionalNullableString(data, 'role', 200) &&
+             isOptionalNullableString(data, 'experience', 100) &&
+             isOptionalNullableString(data, 'exp', 100) &&
+             isOptionalNullableStringOrNumber(data, 'openings', 32) &&
+             isOptionalNullableString(data, 'salary', 150) &&
+             isOptionalNullableString(data, 'lastDate', 64) &&
+             (!('skills' in data) || data.skills == null ||
+              (data.skills is string && data.skills.size() <= 2000) ||
+              isValidList(data.skills, 50)) &&
+             isOptionalNullableString(data, 'qualification', 300) &&
+             isOptionalNullableString(data, 'perks', 2000) &&
+             isOptionalNullableString(data, 'applyLink', 1000) &&
+             isOptionalNullableString(data, 'externalApplyUrl', 1000) &&
+             (!('screeningQuestions' in data) || data.screeningQuestions == null ||
+              isValidList(data.screeningQuestions, 25)) &&
+             isOptionalNullableNumberRange(data, 'durationDays', 1, 365) &&
+             isOptionalTimestampField(data, 'expiresAt') &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 5. startup_likes & startup_likes/{postId}/users/{userId}
+    function isValidPublicStartupLikeCreate(data) {
+      return hasOnlyAllowedFields(['count']) &&
+             'count' in data &&
+             data.count is number &&
+             data.count >= 0 &&
+             data.count <= 1;
+    }
+
+    function isValidPublicStartupLikeUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      let oldCount = ('count' in resource.data && resource.data.count is number)
+        ? resource.data.count
+        : 0;
+      return affected.hasOnly(['count']) &&
+             'count' in data &&
+             data.count is number &&
+             data.count >= 0 &&
+             data.count <= 1000000 &&
+             math.abs(data.count - oldCount) == 1;
+    }
+
+    function isValidPublicStartupLikeUserCreate(data, userId) {
+      return hasOnlyAllowedFields(['userId', 'createdAt']) &&
+             validStringLength(data, 'userId', 1, 120) &&
+             data.userId == userId &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 6. startup_comments
+    function isValidPublicStartupCommentsCreate(data) {
+      return hasOnlyAllowedFields(['comments']) &&
+             'comments' in data &&
+             isValidList(data.comments, 1) &&
+             (data.comments.size() == 0 || isValidCommentItem(data.comments[0]));
+    }
+
+    function isValidPublicStartupCommentsUpdate() {
+      let data = request.resource.data;
+      return hasOnlyAllowedFields(['comments']) &&
+             data.diff(resource.data).affectedKeys().hasOnly(['comments']) &&
+             'comments' in data &&
+             isValidPublicCommentsUpdate(data.comments, resource.data);
+    }
+
+    // 7. startup_communities (+ _private/auth & _pin_verify/{nonce})
+    function isValidCommunityPrivateAuthCreate(data, commId, docId) {
+      return docId == 'auth' &&
+             !exists(/databases/$(database)/documents/startup_communities/$(commId)) &&
+             existsAfter(/databases/$(database)/documents/startup_communities/$(commId)) &&
+             hasOnlyAllowedFields(['pinHash', 'phone', 'email', 'createdAt']) &&
+             hasRequiredFields(['pinHash', 'createdAt']) &&
+             validStringLength(data, 'pinHash', 32, 64) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableEmail(data, 'email') &&
+             isValidTimestampValue(data.createdAt);
+    }
+
+    function isValidCommunityPinVerifyCreate(data, commId, nonce) {
+      return nonce.size() >= 12 &&
+             nonce.size() <= 80 &&
+             !exists(/databases/$(database)/documents/startup_communities/$(commId)/_pin_verify/$(nonce)) &&
+             hasOnlyAllowedFields(['pinHash', 'action', 'targetId', 'createdAt']) &&
+             hasRequiredFields(['pinHash', 'action', 'targetId', 'createdAt']) &&
+             data.action is string &&
+             data.action in ['edit_media', 'create_post'] &&
+             validStringLength(data, 'targetId', 1, 120) &&
+             validStringLength(data, 'pinHash', 32, 64) &&
+             isValidTimestampValue(data.createdAt) &&
+             matchesCommunityPinHash(commId, data.pinHash);
+    }
+
+    function isValidPublicStartupCommunityCreate(data, commId) {
+      return hasOnlyAllowedFields([
+               'name', 'logo', 'coverImage', 'coverPosition', 'description',
+               'city', 'state', 'country', 'postalCode', 'pin', 'ownerId',
+               'memberCount', 'eventCount', 'createdAt', 'updatedAt', 'status'
+             ]) &&
+             hasRequiredFields(['name', 'status']) &&
+             data.status == 'pending' &&
+             !exists(/databases/$(database)/documents/startup_communities/$(commId)/_private/auth) &&
+             existsAfter(/databases/$(database)/documents/startup_communities/$(commId)/_private/auth) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isOptionalNullableString(data, 'logo', 900000) &&
+             isOptionalNullableString(data, 'coverImage', 900000) &&
+             isOptionalNullableString(data, 'coverPosition', 64) &&
+             isOptionalNullableString(data, 'description', 5000) &&
+             isOptionalNullableString(data, 'city', 120) &&
+             isOptionalNullableString(data, 'state', 120) &&
+             isOptionalNullableString(data, 'country', 120) &&
+             isOptionalNullableStringOrNumber(data, 'postalCode', 32) &&
+             isOptionalNullableStringOrNumber(data, 'pin', 32) &&
+             isOptionalNullableString(data, 'ownerId', 120) &&
+             (!('memberCount' in data) || (data.memberCount is number && data.memberCount >= 0 && data.memberCount <= 1)) &&
+             (!('eventCount' in data) || (data.eventCount is number && data.eventCount == 0)) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidPublicStartupCommunityFollowUpdate(affected, data) {
+      let oldMembers = ('memberCount' in resource.data && resource.data.memberCount is number)
+        ? resource.data.memberCount
+        : 0;
+      return affected.hasOnly(['memberCount']) &&
+             affected.hasAny(['memberCount']) &&
+             'memberCount' in data &&
+             data.memberCount is number &&
+             data.memberCount >= 0 &&
+             data.memberCount <= 10000000 &&
+             math.abs(data.memberCount - oldMembers) == 1;
+    }
+
+    function isValidPublicStartupCommunityMediaUpdate(commId, affected, data) {
+      return affected.hasOnly(['logo', 'coverImage', 'coverPosition', 'updatedAt', '_verifyNonce']) &&
+             affected.hasAny(['_verifyNonce']) &&
+             '_verifyNonce' in data &&
+             hasValidCommunityPinReceipt(commId, data._verifyNonce, 'edit_media', true, commId) &&
+             (!affected.hasAny(['logo']) || isOptionalNullableString(data, 'logo', 900000)) &&
+             (!affected.hasAny(['coverImage']) || isOptionalNullableString(data, 'coverImage', 900000)) &&
+             (!affected.hasAny(['coverPosition']) || isOptionalNullableString(data, 'coverPosition', 64)) &&
+             (!affected.hasAny(['updatedAt']) || isOptionalTimestampField(data, 'updatedAt'));
+    }
+
+    function isValidPublicStartupCommunityEventCountUpdate(commId, affected, data) {
+      let oldEvents = ('eventCount' in resource.data && resource.data.eventCount is number)
+        ? resource.data.eventCount
+        : 0;
+      return affected.hasOnly(['eventCount', 'updatedAt', '_verifyNonce']) &&
+             affected.hasAny(['eventCount']) &&
+             affected.hasAny(['_verifyNonce']) &&
+             '_verifyNonce' in data &&
+             hasValidCommunityPinReceipt(commId, data._verifyNonce, 'create_post', false, '') &&
+             'eventCount' in data &&
+             data.eventCount is number &&
+             data.eventCount >= 1 &&
+             data.eventCount <= 1000000 &&
+             data.eventCount == oldEvents + 1 &&
+             (!affected.hasAny(['updatedAt']) || isOptionalTimestampField(data, 'updatedAt'));
+    }
+
+    function isValidPublicStartupCommunityUpdate(commId) {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      return areImmutableFieldsUnchanged([
+               'status', 'securityPin', 'pin', 'name', 'description',
+               'city', 'state', 'country', 'postalCode',
+               'phone', 'email', 'ownerId', 'createdAt'
+             ]) &&
+             (isValidPublicStartupCommunityFollowUpdate(affected, data) ||
+              isValidPublicStartupCommunityMediaUpdate(commId, affected, data) ||
+              isValidPublicStartupCommunityEventCountUpdate(commId, affected, data));
+    }
+
+    // 8. startup_communities_v1
+    function isValidPublicStartupCommunityV1Create(data) {
+      return hasOnlyAllowedFields([
+               'category', 'createdAt', 'description', 'founderEmail', 'founderName',
+               'id', 'logoUrl', 'membersCount', 'name', 'posts', 'postsCount', 'status'
+             ]) &&
+             hasRequiredFields(['name', 'status']) &&
+             data.status == 'pending' &&
+             validStringLength(data, 'name', 1, 150) &&
+             isOptionalNullableString(data, 'category', 80) &&
+             isOptionalNullableString(data, 'description', 5000) &&
+             isOptionalNullableEmail(data, 'founderEmail') &&
+             isOptionalNullableString(data, 'founderName', 150) &&
+             isOptionalNullableString(data, 'id', 120) &&
+             isOptionalNullableString(data, 'logoUrl', 900000) &&
+             (!('membersCount' in data) || (data.membersCount is number && data.membersCount >= 0 && data.membersCount <= 1)) &&
+             (!('postsCount' in data) || (data.postsCount is number && data.postsCount == 0)) &&
+             (!('posts' in data) || (data.posts is list && data.posts.size() == 0)) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 9. startup_community_posts
+    function isValidPublicStartupCommunityPostCreate(data, postId) {
+      return hasOnlyAllowedFields([
+               'communityId', 'authorName', 'authorTitle', 'content', 'createdAt',
+               'helpfulCount', 'comments', 'commentCount', 'hasEventCard',
+               'imageUrl', 'eventTitle', 'eventLocation', 'eventDate', 'eventImage',
+               '_verifyNonce'
+             ]) &&
+             hasRequiredFields(['communityId', 'content', '_verifyNonce']) &&
+             validStringLength(data, 'communityId', 1, 120) &&
+             hasValidCommunityPinReceipt(data.communityId, data._verifyNonce, 'create_post', true, postId) &&
+             validStringLength(data, 'content', 0, 10000) &&
+             (data.content.size() > 0 ||
+              ('imageUrl' in data && data.imageUrl is string && data.imageUrl.size() > 0) ||
+              ('eventImage' in data && data.eventImage is string && data.eventImage.size() > 0)) &&
+             isOptionalNullableString(data, 'authorName', 120) &&
+             isOptionalNullableString(data, 'authorTitle', 200) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             (!('helpfulCount' in data) || (data.helpfulCount is number && data.helpfulCount == 0)) &&
+             (!('commentCount' in data) || (data.commentCount is number && data.commentCount == 0)) &&
+             (!('comments' in data) || (data.comments is list && data.comments.size() == 0)) &&
+             isOptionalNullableBool(data, 'hasEventCard') &&
+             isOptionalNullableString(data, 'imageUrl', 900000) &&
+             isOptionalNullableString(data, 'eventTitle', 250) &&
+             isOptionalNullableString(data, 'eventLocation', 250) &&
+             isOptionalNullableString(data, 'eventDate', 120) &&
+             isOptionalNullableString(data, 'eventImage', 900000);
+    }
+
+    function isValidPublicStartupCommunityPostUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      let oldHelpful = ('helpfulCount' in resource.data && resource.data.helpfulCount is number)
+        ? resource.data.helpfulCount
+        : 0;
+      let oldCommentCount = ('commentCount' in resource.data && resource.data.commentCount is number)
+        ? resource.data.commentCount
+        : 0;
+      return affected.hasOnly(['helpfulCount', 'comments', 'commentCount']) &&
+             areImmutableFieldsUnchanged([
+               'communityId', 'authorName', 'authorTitle', 'content',
+               'createdAt', 'hasEventCard', 'imageUrl',
+               'eventTitle', 'eventLocation', 'eventDate', 'eventImage', '_verifyNonce'
+             ]) &&
+             (!affected.hasAny(['helpfulCount']) ||
+              ('helpfulCount' in data && data.helpfulCount is number &&
+               data.helpfulCount >= 0 && data.helpfulCount <= 1000000 &&
+               math.abs(data.helpfulCount - oldHelpful) == 1)) &&
+             (!affected.hasAny(['commentCount']) ||
+              ('commentCount' in data && data.commentCount is number &&
+               data.commentCount >= 0 && data.commentCount <= 1000000 &&
+               data.commentCount >= oldCommentCount &&
+               data.commentCount <= oldCommentCount + 1)) &&
+             (!affected.hasAny(['comments']) ||
+              ('comments' in data && isValidPublicCommentsUpdate(data.comments, resource.data)));
+    }
+
+    // 10 & 11. job_applications & founder_job_applications
+    function isValidPublicJobApplicationCreate(data) {
+      return hasOnlyAllowedFields([
+               'jobId', 'jobTitle', 'company', 'recruiterId',
+               'name', 'email', 'phone', 'location',
+               'experienceYears', 'portfolioUrl', 'resumeFileName',
+               'coverNote', 'status', 'appliedAt', 'atsScore',
+               'createdAt', 'resumeUrl', 'resumeText', 'resumePDF'
+             ]) &&
+             hasRequiredFields(['name', 'email']) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isValidEmail(data.email) &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'jobTitle', 250) &&
+             isOptionalNullableString(data, 'company', 200) &&
+             isOptionalNullableString(data, 'recruiterId', 150) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableString(data, 'location', 160) &&
+             isOptionalNullableStringOrNumber(data, 'experienceYears', 60) &&
+             isOptionalNullableString(data, 'portfolioUrl', 500) &&
+             isOptionalNullableString(data, 'resumeFileName', 250) &&
+             isOptionalNullableString(data, 'coverNote', 5000) &&
+             (!('status' in data) || data.status == null || data.status in ['applied', 'pending', 'new']) &&
+             isOptionalTimestampField(data, 'appliedAt') &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalNullableNumberRange(data, 'atsScore', 0, 100) &&
+             isOptionalNullableString(data, 'resumeUrl', 1000) &&
+             isOptionalNullableString(data, 'resumeText', 900000) &&
+             isOptionalNullableString(data, 'resumePDF', 900000);
+    }
+
+    // 12. applicants
+    function isValidPublicApplicantCreate(data) {
+      return hasOnlyAllowedFields([
+               'age', 'applied', 'appliedAt', 'ats', 'avatar', 'education',
+               'email', 'expectedSalary', 'experience', 'favourite', 'id',
+               'jobId', 'location', 'name', 'notes', 'noticePeriod',
+               'phone', 'rating', 'resumePDF', 'resumeText', 'role',
+               'screeningAnswers', 'source', 'sourcedBy', 'stage',
+               'timeline', 'updatedAt', 'createdAt', 'status',
+               'portfolioUrl', 'coverNote'
+             ]) &&
+             hasRequiredFields(['name', 'email']) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isValidEmail(data.email) &&
+             isOptionalNullableStringOrNumber(data, 'age', 32) &&
+             isOptionalNullableString(data, 'applied', 100) &&
+             isOptionalTimestampField(data, 'appliedAt') &&
+             isOptionalTimestampField(data, 'updatedAt') &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalNullableNumberRange(data, 'ats', 0, 100) &&
+             isOptionalNullableString(data, 'avatar', 200000) &&
+             isOptionalNullableString(data, 'education', 500) &&
+             isOptionalNullableStringOrNumber(data, 'expectedSalary', 100) &&
+             isOptionalNullableStringOrNumber(data, 'experience', 100) &&
+             (!('favourite' in data) || data.favourite == null || data.favourite == false) &&
+             isOptionalNullableString(data, 'id', 120) &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'location', 200) &&
+             isOptionalNullableString(data, 'notes', 5000) &&
+             isOptionalNullableString(data, 'noticePeriod', 100) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             (!('rating' in data) || data.rating == null || (data.rating is number && data.rating == 0)) &&
+             isOptionalNullableString(data, 'resumePDF', 900000) &&
+             isOptionalNullableString(data, 'resumeText', 900000) &&
+             isOptionalNullableString(data, 'role', 200) &&
+             (!('screeningAnswers' in data) || data.screeningAnswers == null ||
+              isValidList(data.screeningAnswers, 50) ||
+              (data.screeningAnswers is map && data.screeningAnswers.size() <= 50) ||
+              (data.screeningAnswers is string && data.screeningAnswers.size() <= 10000)) &&
+             isOptionalNullableString(data, 'source', 120) &&
+             isOptionalNullableString(data, 'sourcedBy', 120) &&
+             (!('stage' in data) || data.stage == null ||
+              data.stage in ['applied', 'Applied', 'new', 'New', 'pending', 'Pending', 'screening', 'Screening']) &&
+             (!('status' in data) || data.status == null || data.status in ['applied', 'pending', 'new']) &&
+             (!('timeline' in data) || data.timeline == null || isValidList(data.timeline, 20)) &&
+             isOptionalNullableString(data, 'portfolioUrl', 500) &&
+             isOptionalNullableString(data, 'coverNote', 5000);
+    }
+
+    // 13. applications
+    function isValidPublicApplicationCreate(data) {
+      return hasOnlyAllowedFields([
+               'atsScore', 'createdAt', 'email', 'name', 'phone',
+               'recruiterId', 'resume', 'jobId', 'jobTitle', 'company',
+               'coverNote', 'portfolioUrl', 'status'
+             ]) &&
+             hasRequiredFields(['name', 'email']) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isValidEmail(data.email) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableString(data, 'recruiterId', 150) &&
+             isOptionalNullableString(data, 'resume', 900000) &&
+             isOptionalNullableNumberRange(data, 'atsScore', 0, 100) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'jobTitle', 250) &&
+             isOptionalNullableString(data, 'company', 200) &&
+             isOptionalNullableString(data, 'coverNote', 5000) &&
+             isOptionalNullableString(data, 'portfolioUrl', 500) &&
+             (!('status' in data) || data.status == null || data.status in ['applied', 'pending', 'new']);
+    }
+
+    // 14. founder_job_portal_applications_v1
+    function isValidPublicPortalApplicationV1Create(data) {
+      return hasOnlyAllowedFields([
+               'candidateEmail', 'candidateName', 'candidatePhone', 'coverNote',
+               'jobId', 'resumeLink', 'status', 'submittedAt', 'createdAt'
+             ]) &&
+             hasRequiredFields(['candidateName', 'candidateEmail']) &&
+             validStringLength(data, 'candidateName', 1, 150) &&
+             isValidEmail(data.candidateEmail) &&
+             isOptionalNullableString(data, 'candidatePhone', 40) &&
+             isOptionalNullableString(data, 'coverNote', 5000) &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'resumeLink', 900000) &&
+             (!('status' in data) || data.status == null || data.status in ['applied', 'pending', 'new', 'submitted']) &&
+             isOptionalTimestampField(data, 'submittedAt') &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 15. founder_job_portal_candidates_v1
+    function isValidPublicPortalCandidateV1Create(data) {
+      return hasOnlyAllowedFields([
+               'atsScore', 'coverLetter', 'createdAt', 'email', 'id',
+               'jobId', 'name', 'phone', 'resumeLink', 'resumeText', 'status'
+             ]) &&
+             hasRequiredFields(['name', 'email']) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isValidEmail(data.email) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableString(data, 'id', 120) &&
+             isOptionalNullableString(data, 'jobId', 120) &&
+             isOptionalNullableString(data, 'coverLetter', 10000) &&
+             isOptionalNullableString(data, 'resumeLink', 900000) &&
+             isOptionalNullableString(data, 'resumeText', 900000) &&
+             isOptionalNullableNumberRange(data, 'atsScore', 0, 100) &&
+             (!('status' in data) || data.status == null || data.status in ['applied', 'pending', 'new']) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 16. founder_feedback
+    function isValidPublicFeedbackCreate(data) {
+      return hasOnlyAllowedFields([
+               'communityId', 'communityName', 'createdAt', 'email',
+               'message', 'phone', 'status', 'type', 'name'
+             ]) &&
+             hasRequiredFields(['message']) &&
+             validStringLength(data, 'message', 1, 5000) &&
+             isOptionalNullableString(data, 'type', 60) &&
+             isOptionalNullableString(data, 'communityId', 120) &&
+             isOptionalNullableString(data, 'communityName', 160) &&
+             isOptionalNullableString(data, 'name', 120) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableEmail(data, 'email') &&
+             (!('status' in data) || data.status == null || data.status in ['pending', 'new', 'open']) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    // 17. access_requests
+    function isValidPublicAccessRequestCreate(data) {
+      return hasOnlyAllowedFields([
+               'company', 'date', 'designation', 'email',
+               'id', 'message', 'name', 'phone', 'status', 'createdAt'
+             ]) &&
+             hasRequiredFields(['name', 'email']) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isValidEmail(data.email) &&
+             isOptionalNullableString(data, 'company', 160) &&
+             isOptionalNullableString(data, 'designation', 160) &&
+             isOptionalNullableString(data, 'id', 120) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableString(data, 'message', 5000) &&
+             isOptionalTimestampField(data, 'date') &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             (!('status' in data) || data.status == null || data.status in ['pending', 'new']);
+    }
+
+    // 19. startup_journeys (+ _private/auth & _pin_verify/{nonce})
+    function isValidStartupJourneyPrivateAuthCreate(data, startupId, docId) {
+      return docId == 'auth' &&
+             !exists(/databases/$(database)/documents/startup_journeys/$(startupId)) &&
+             existsAfter(/databases/$(database)/documents/startup_journeys/$(startupId)) &&
+             hasOnlyAllowedFields(['pinHash', 'phone', 'email', 'createdAt']) &&
+             hasRequiredFields(['pinHash', 'createdAt']) &&
+             validStringLength(data, 'pinHash', 32, 64) &&
+             isOptionalNullableString(data, 'phone', 40) &&
+             isOptionalNullableEmail(data, 'email') &&
+             isValidTimestampValue(data.createdAt);
+    }
+
+    function isValidStartupJourneyPinVerifyCreate(data, startupId, nonce) {
+      return nonce.size() >= 12 &&
+             nonce.size() <= 80 &&
+             !exists(/databases/$(database)/documents/startup_journeys/$(startupId)/_pin_verify/$(nonce)) &&
+             hasOnlyAllowedFields(['pinHash', 'action', 'targetId', 'createdAt']) &&
+             hasRequiredFields(['pinHash', 'action', 'targetId', 'createdAt']) &&
+             data.action is string &&
+             data.action in ['edit_media', 'create_post'] &&
+             validStringLength(data, 'targetId', 1, 120) &&
+             validStringLength(data, 'pinHash', 32, 64) &&
+             isValidTimestampValue(data.createdAt) &&
+             matchesStartupJourneyPinHash(startupId, data.pinHash);
+    }
+
+    function isValidPublicStartupJourneyCreate(data, startupId) {
+      return hasOnlyAllowedFields([
+               'name', 'logo', 'coverImage', 'location', 'stage', 'website', 'problem',
+               'teamSize', 'traction', 'isFundraising', 'fundraisingTarget',
+               'fundAllocation', 'currentNeed', 'phone', 'email',
+               'founderHandle', 'ownerId',
+               'followersCount', 'followedBy', 'updatesCount',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'name', 'location', 'stage', 'problem', 'phone',
+               'email', 'founderHandle', 'status', 'createdAt'
+             ]) &&
+             data.status == 'pending' &&
+             !exists(/databases/$(database)/documents/startup_journeys/$(startupId)/_private/auth) &&
+             existsAfter(/databases/$(database)/documents/startup_journeys/$(startupId)/_private/auth) &&
+             validStringLength(data, 'name', 1, 150) &&
+             isOptionalNullableString(data, 'logo', 900000) &&
+             isOptionalNullableString(data, 'coverImage', 900000) &&
+             validStringLength(data, 'location', 1, 150) &&
+             validStringLength(data, 'stage', 1, 60) &&
+             isOptionalNullableString(data, 'website', 300) &&
+             validStringLength(data, 'problem', 1, 1000) &&
+             isOptionalNullableString(data, 'teamSize', 60) &&
+             isOptionalNullableString(data, 'traction', 120) &&
+             isOptionalNullableBool(data, 'isFundraising') &&
+             isOptionalNullableString(data, 'fundraisingTarget', 120) &&
+             isOptionalNullableString(data, 'fundAllocation', 300) &&
+             isOptionalNullableString(data, 'currentNeed', 500) &&
+             validStringLength(data, 'phone', 6, 40) &&
+             isValidEmail(data.email) &&
+             validStringLength(data, 'founderHandle', 2, 40) &&
+             isOptionalNullableString(data, 'ownerId', 120) &&
+             (!('followersCount' in data) ||
+              (data.followersCount is number && (data.followersCount == 0 || data.followersCount == 1))) &&
+             (!('followedBy' in data) ||
+              (isValidList(data.followedBy, 10) &&
+               (data.followedBy.size() == 0 ||
+                (data.followedBy[0] is string && data.followedBy[0].size() >= 1 && data.followedBy[0].size() <= 120 &&
+                 data.followedBy[data.followedBy.size() - 1] is string &&
+                 data.followedBy[data.followedBy.size() - 1].size() >= 1 &&
+                 data.followedBy[data.followedBy.size() - 1].size() <= 120)))) &&
+             (!('updatesCount' in data) || (data.updatesCount is number && data.updatesCount == 0)) &&
+             isValidTimestampValue(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidPublicStartupJourneyFollowUpdate(affected, data) {
+      let oldFollowers = ('followersCount' in resource.data && resource.data.followersCount is number)
+        ? resource.data.followersCount
+        : 0;
+      let oldFollowedBySize = ('followedBy' in resource.data && resource.data.followedBy is list)
+        ? resource.data.followedBy.size()
+        : 0;
+      return affected.hasOnly(['followersCount', 'followedBy', 'updatedAt']) &&
+             affected.hasAny(['followersCount']) &&
+             'followersCount' in data &&
+             data.followersCount is number &&
+             data.followersCount >= 0 &&
+             data.followersCount <= 1000000 &&
+             math.abs(data.followersCount - oldFollowers) == 1 &&
+             (!affected.hasAny(['followedBy']) ||
+              ('followedBy' in data && isValidList(data.followedBy, 5000) &&
+               math.abs(data.followedBy.size() - oldFollowedBySize) <= 1 &&
+               (data.followedBy.size() == 0 ||
+                (data.followedBy[data.followedBy.size() - 1] is string &&
+                 data.followedBy[data.followedBy.size() - 1].size() >= 1 &&
+                 data.followedBy[data.followedBy.size() - 1].size() <= 120)))) &&
+             (!affected.hasAny(['updatedAt']) || isOptionalTimestampField(data, 'updatedAt'));
+    }
+
+    function isValidPublicStartupJourneyMediaUpdate(startupId, affected, data) {
+      return affected.hasOnly(['logo', 'coverImage', 'currentNeed', 'updatedAt', '_verifyNonce']) &&
+             affected.hasAny(['_verifyNonce']) &&
+             '_verifyNonce' in data &&
+             hasValidStartupJourneyPinReceipt(startupId, data._verifyNonce, 'edit_media', true, startupId) &&
+             (!affected.hasAny(['logo']) || isOptionalNullableString(data, 'logo', 900000)) &&
+             (!affected.hasAny(['coverImage']) || isOptionalNullableString(data, 'coverImage', 900000)) &&
+             (!affected.hasAny(['currentNeed']) || isOptionalNullableString(data, 'currentNeed', 500)) &&
+             (!affected.hasAny(['updatedAt']) || isOptionalTimestampField(data, 'updatedAt'));
+    }
+
+    function isValidPublicStartupJourneyUpdatesCountUpdate(startupId, affected, data) {
+      let oldUpdates = ('updatesCount' in resource.data && resource.data.updatesCount is number)
+        ? resource.data.updatesCount
+        : 0;
+      return affected.hasOnly(['updatesCount', 'updatedAt', '_verifyNonce']) &&
+             affected.hasAny(['updatesCount']) &&
+             affected.hasAny(['_verifyNonce']) &&
+             '_verifyNonce' in data &&
+             hasValidStartupJourneyPinReceipt(startupId, data._verifyNonce, 'create_post', false, '') &&
+             'updatesCount' in data &&
+             data.updatesCount is number &&
+             data.updatesCount >= 1 &&
+             data.updatesCount <= 100000 &&
+             data.updatesCount == oldUpdates + 1 &&
+             (!affected.hasAny(['updatedAt']) || isOptionalTimestampField(data, 'updatedAt'));
+    }
+
+    function isValidPublicStartupJourneyUpdate(startupId) {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      return areImmutableFieldsUnchanged([
+               'name', 'location', 'stage', 'website', 'problem',
+               'teamSize', 'traction', 'isFundraising', 'fundraisingTarget',
+               'fundAllocation', 'phone', 'email', 'founderHandle',
+               'securityPin', 'ownerId', 'status', 'createdAt'
+             ]) &&
+             (isValidPublicStartupJourneyFollowUpdate(affected, data) ||
+              isValidPublicStartupJourneyMediaUpdate(startupId, affected, data) ||
+              isValidPublicStartupJourneyUpdatesCountUpdate(startupId, affected, data));
+    }
+
+    // 20. startup_journey_posts
+    function isValidPublicStartupJourneyPostCreate(data, postId) {
+      return hasOnlyAllowedFields([
+               'startupId', 'startupName', 'startupLogo', 'startupLocation',
+               'startupStage', 'founderHandle', 'authorHandle', 'category',
+               'customLabel', 'content', 'imageUrl', 'likesCount', 'likedBy',
+               'commentCount', 'comments', 'createdAt', '_verifyNonce'
+             ]) &&
+             hasRequiredFields([
+               'startupId', 'startupName', 'founderHandle', 'authorHandle',
+               'content', 'createdAt', '_verifyNonce'
+             ]) &&
+             validStringLength(data, 'startupId', 1, 120) &&
+             hasValidStartupJourneyPinReceipt(data.startupId, data._verifyNonce, 'create_post', true, postId) &&
+             validStringLength(data, 'startupName', 1, 150) &&
+             isOptionalNullableString(data, 'startupLogo', 900000) &&
+             isOptionalNullableString(data, 'startupLocation', 150) &&
+             isOptionalNullableString(data, 'startupStage', 60) &&
+             validStringLength(data, 'founderHandle', 2, 40) &&
+             validStringLength(data, 'authorHandle', 2, 40) &&
+             isOptionalNullableString(data, 'category', 40) &&
+             isOptionalNullableString(data, 'customLabel', 40) &&
+             validStringLength(data, 'content', 1, 10000) &&
+             isOptionalNullableString(data, 'imageUrl', 900000) &&
+             (!('likesCount' in data) || (data.likesCount is number && data.likesCount == 0)) &&
+             (!('likedBy' in data) || (data.likedBy is list && data.likedBy.size() == 0)) &&
+             (!('commentCount' in data) || (data.commentCount is number && data.commentCount == 0)) &&
+             (!('comments' in data) || (data.comments is list && data.comments.size() == 0)) &&
+             isValidTimestampValue(data.createdAt);
+    }
+
+    function isValidPublicStartupJourneyPostUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      let oldLikes = ('likesCount' in resource.data && resource.data.likesCount is number)
+        ? resource.data.likesCount
+        : 0;
+      let oldLikedBySize = ('likedBy' in resource.data && resource.data.likedBy is list)
+        ? resource.data.likedBy.size()
+        : 0;
+      let oldCommentCount = ('commentCount' in resource.data && resource.data.commentCount is number)
+        ? resource.data.commentCount
+        : 0;
+      return affected.hasOnly(['likesCount', 'likedBy', 'commentCount', 'comments']) &&
+             areImmutableFieldsUnchanged([
+               'startupId', 'startupName', 'startupLogo', 'startupLocation',
+               'startupStage', 'founderHandle', 'authorHandle', 'category',
+               'customLabel', 'content', 'imageUrl', 'createdAt', '_verifyNonce'
+             ]) &&
+             (!affected.hasAny(['likesCount']) ||
+              ('likesCount' in data && data.likesCount is number &&
+               data.likesCount >= 0 && data.likesCount <= 1000000 &&
+               math.abs(data.likesCount - oldLikes) == 1)) &&
+             (!affected.hasAny(['likedBy']) ||
+              ('likedBy' in data && isValidList(data.likedBy, 5000) &&
+               math.abs(data.likedBy.size() - oldLikedBySize) <= 1 &&
+               (data.likedBy.size() == 0 ||
+                (data.likedBy[data.likedBy.size() - 1] is string &&
+                 data.likedBy[data.likedBy.size() - 1].size() >= 1 &&
+                 data.likedBy[data.likedBy.size() - 1].size() <= 120)))) &&
+             (!affected.hasAny(['commentCount']) ||
+              ('commentCount' in data && data.commentCount is number &&
+               data.commentCount >= 0 && data.commentCount <= 100000 &&
+               data.commentCount >= oldCommentCount &&
+               data.commentCount <= oldCommentCount + 1)) &&
+             (!affected.hasAny(['comments']) ||
+              ('comments' in data && isValidPublicCommentsUpdate(data.comments, resource.data)));
+    }
+
+    // 21. startup_journey_notifications
+    function isValidPublicStartupJourneyNotifCreate(data) {
+      return hasOnlyAllowedFields([
+               'recipientHandle', 'actorHandle', 'type', 'startupId',
+               'startupName', 'postId', 'snippet', 'read', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'recipientHandle', 'actorHandle', 'type', 'startupId',
+               'startupName', 'postId', 'read', 'createdAt'
+             ]) &&
+             validStringLength(data, 'recipientHandle', 2, 40) &&
+             validStringLength(data, 'actorHandle', 2, 40) &&
+             data.type is string &&
+             data.type in ['like', 'comment', 'reply'] &&
+             validStringLength(data, 'startupId', 1, 120) &&
+             validStringLength(data, 'startupName', 1, 150) &&
+             validStringLength(data, 'postId', 1, 120) &&
+             isOptionalNullableString(data, 'snippet', 240) &&
+             data.read is bool &&
+             data.read == false &&
+             isValidTimestampValue(data.createdAt);
+    }
+
+    function isValidPublicStartupJourneyNotifUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      return affected.hasOnly(['read']) &&
+             areImmutableFieldsUnchanged([
+               'recipientHandle', 'actorHandle', 'type', 'startupId',
+               'startupName', 'postId', 'snippet', 'createdAt'
+             ]) &&
+             'read' in data &&
+             data.read is bool;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Public Home Feed Posts
+    match /home_posts/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicHomePostCreate(request.resource.data);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicHomePostUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // 2. Public Community Q&A & Co-founder Posts
+    match /community_posts/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicCommunityPostCreate(request.resource.data);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicCommunityPostUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // 3. Job Portal Listings (Public pending submission only; CRM manages approval/edits)
+    match /founder_job_portal_jobs_v1/{jobId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicJobCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 4. Official Startup News, Funding, Stories, Events & Accelerators (CRM/Team-only writes)
+    match /startup_posts/{postId} {
+      allow read: if true;
+      allow create: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 5. Startup Article Likes Counter & Per-User Like Markers
+    match /startup_likes/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupLikeCreate(request.resource.data);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupLikeUpdate();
+      allow delete: if isAuthenticated();
+
+      match /users/{userId} {
+        allow get: if true;
+        allow list: if isAuthenticated();
+        allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                         isValidPublicStartupLikeUserCreate(request.resource.data, userId);
+        allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+        allow delete: if isAuthenticated() ||
+                         (exists(/databases/$(database)/documents/startup_likes/$(postId)) &&
+                          existsAfter(/databases/$(database)/documents/startup_likes/$(postId)) &&
+                          isValidStartupLikeDecrement(
+                            get(/databases/$(database)/documents/startup_likes/$(postId)).data,
+                            getAfter(/databases/$(database)/documents/startup_likes/$(postId)).data
+                          ));
+      }
+    }
+
+    // 6. Startup Article Comments
+    match /startup_comments/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommentsCreate(request.resource.data);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommentsUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // 7. Startup Communities (Public pending submission with private PIN auth & PIN-verified owner updates)
+    match /startup_communities/{commId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommunityCreate(request.resource.data, commId);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommunityUpdate(commId);
+      allow delete: if isAuthenticated();
+
+      // Private credentials & contact PII (NEVER publicly readable)
+      match /_private/{docId} {
+        allow read: if isAuthenticated();
+        allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                         isValidCommunityPrivateAuthCreate(request.resource.data, commId, docId);
+        allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+        allow delete: if isAuthenticated();
+      }
+
+      // Write-once blind PIN verification receipts (unreadable, immutable, non-deletable)
+      match /_pin_verify/{nonce} {
+        allow read, update, delete: if false;
+        allow create: if isValidCommunityPinVerifyCreate(request.resource.data, commId, nonce);
+      }
+    }
+
+    // 8. Startup Communities v1 (Public pending submission only; CRM manages updates)
+    match /startup_communities_v1/{commId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommunityV1Create(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 9. Startup Community Feed Posts & Events (PIN-verified public create; strict counter/comment updates)
+    match /startup_community_posts/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommunityPostCreate(request.resource.data, postId);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupCommunityPostUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // ---------------------------------------------------------------
+    // Private PII / Applications / Feedback / Access Requests
+    // Strictly deny unauthenticated reads, updates, and deletes
+    // ---------------------------------------------------------------
+
+    // 10. Candidate Job Applications (Spread One /apply)
+    match /job_applications/{appId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicJobApplicationCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 11. Founder Job Applications Mirror (Spread One /apply)
+    match /founder_job_applications/{appId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicJobApplicationCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 12. CRM Applicants Pipeline
+    match /applicants/{applicantId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicApplicantCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 13. Applications (Legacy / Secondary Intake)
+    match /applications/{appId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicApplicationCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 14. Job Portal Applications v1
+    match /founder_job_portal_applications_v1/{appId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicPortalApplicationV1Create(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 15. Job Portal Candidates v1
+    match /founder_job_portal_candidates_v1/{candId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicPortalCandidateV1Create(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 16. Founder Feedback & Forgot Passcode Requests
+    match /founder_feedback/{feedbackId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicFeedbackCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // 17. Recruiter CRM Access Requests
+    match /access_requests/{reqId} {
+      allow read: if isAuthenticated();
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicAccessRequestCreate(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // ---------------------------------------------------------------
+    // Internal Staff Configuration
+    // ---------------------------------------------------------------
+
+    // 18. System Settings (global_config, teamRecruiters, adminProfile, pendingRegistrations)
+    match /system_settings/{docId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+      allow delete: if isAuthenticated();
+    }
+
+    // ---------------------------------------------------------------
+    // Discover Startups & Startup Journeys
+    // ---------------------------------------------------------------
+
+    // 19. Startup Journeys (Public pending submission with private PIN auth & PIN-verified owner updates)
+    match /startup_journeys/{startupId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyCreate(request.resource.data, startupId);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyUpdate(startupId);
+      allow delete: if isAuthenticated();
+
+      // Private credentials (NEVER publicly readable)
+      match /_private/{docId} {
+        allow read: if isAuthenticated();
+        allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                         isValidStartupJourneyPrivateAuthCreate(request.resource.data, startupId, docId);
+        allow update: if isAuthenticated() && isValidStaffDoc(request.resource.data);
+        allow delete: if isAuthenticated();
+      }
+
+      // Write-once blind PIN verification receipts (unreadable, immutable, non-deletable)
+      match /_pin_verify/{nonce} {
+        allow read, update, delete: if false;
+        allow create: if isValidStartupJourneyPinVerifyCreate(request.resource.data, startupId, nonce);
+      }
+    }
+
+    // 20. Startup Journey Posts (PIN-verified public create; strict like/comment updates)
+    match /startup_journey_posts/{postId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyPostCreate(request.resource.data, postId);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyPostUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // 21. Startup Journey Notifications (Public validated creation & read-status toggle only)
+    match /startup_journey_notifications/{notifId} {
+      allow read: if true;
+      allow create: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyNotifCreate(request.resource.data);
+      allow update: if (isAuthenticated() && isValidStaffDoc(request.resource.data)) ||
+                       isValidPublicStartupJourneyNotifUpdate();
+      allow delete: if isAuthenticated();
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

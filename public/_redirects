@@ -1,1 +1,19 @@
-/*    /index.html   200
+# Block sensitive / internal files on Netlify
+/*.py                /404.html         404!
+/server.js           /404.html         404!
+/firestore.rules     /404.html         404!
+/firebase.json       /404.html         404!
+/package.json        /404.html         404!
+/package-lock.json   /404.html         404!
+/bun.lock            /404.html         404!
+/vite.config.ts      /404.html         404!
+/BACKUP_*            /404.html         404!
+/.env*               /404.html         404!
+/scratch/*           /404.html         404!
+
+# Canonical Apply routes
+/apply               /apply/index.html 200
+/apply/*             /apply/index.html 200
+
+# SPA clean SEO routes fallback
+/*                   /index.html       200
