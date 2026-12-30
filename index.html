@@ -7639,19 +7639,19 @@ html.dark #iframe-community .community-shell-card .comment-item {
     }
   }
 
-  function loadAllAlerts() {
-    // Regular Home posts only (approved jobs come cleanly from founder_job_portal_jobs_v1 with real title & company)
-    db.collection("home_posts").onSnapshot(s => {
-      let temp = [];
-      s.forEach(d => {
-        const data = d.data() || {};
+  window.pushAlertsFromSource = function(source, rawItems) {
+    if (!Array.isArray(rawItems)) return;
+    if (source === 'home') {
+      const temp = [];
+      rawItems.forEach(data => {
+        if (!data || !data.id) return;
         const isJob = Boolean(data.jobId || data.crmJobId || (data.content && (data.content.includes('job-feed-post-card') || data.content.includes('openViewModalById'))));
         if (isJob) return;
         const ts = data.timestamp || data.createdAt;
         if (!getTsMs(ts)) return;
         temp.push({
           ...data,
-          id: d.id,
+          id: data.id,
           timestamp: ts,
           source: 'home',
           alertContent: data.content || data.title || 'New update',
@@ -7660,31 +7660,25 @@ html.dark #iframe-community .community-shell-card .comment-item {
       });
       temp.sort((a, b) => getTsMs(b.timestamp) - getTsMs(a.timestamp));
       updateAlerts('home', temp.slice(0, 20));
-    }, err => {
-      console.warn("Home alerts onSnapshot error:", err);
-    });
-
-    db.collection("community_posts").orderBy('createdAt', 'desc').limit(20).onSnapshot(s => {
-      let temp = [];
-      s.forEach(d => {
-        const data = d.data() || {};
-        temp.push({ ...data, id: d.id, source: 'community', alertContent: data.question || data.content || '', alertName: data.name || 'Member', timestamp: data.createdAt });
-      });
+    } else if (source === 'community') {
+      const temp = rawItems.slice(0, 20).map(data => ({
+        ...data,
+        id: data.id,
+        source: 'community',
+        alertContent: data.question || data.content || (data.cofounderData && data.cofounderData.project) || '',
+        alertName: data.name || 'Member',
+        timestamp: data.createdAt
+      }));
       updateAlerts('community', temp);
-    }, err => {
-      console.warn("Community alerts onSnapshot error:", err);
-    });
-
-    // Listen directly to all approved jobs and sort in JS so mixed string/Timestamp dates never drop new jobs
-    db.collection("founder_job_portal_jobs_v1").where('status', '==', 'approved').onSnapshot(s => {
-      let temp = [];
-      s.forEach(d => {
-        const data = d.data() || {};
+    } else if (source === 'jobs') {
+      const temp = [];
+      rawItems.forEach(data => {
+        if (!data || !data.id) return;
         const ts = data.approvedAt || data.createdAt;
         if (!getTsMs(ts)) return;
         temp.push({
           ...data,
-          id: d.id,
+          id: data.id,
           source: 'jobs',
           alertContent: (data.title || 'Job') + ' at ' + (data.company || 'Company'),
           alertName: data.company || 'Company',
@@ -7693,21 +7687,29 @@ html.dark #iframe-community .community-shell-card .comment-item {
       });
       temp.sort((a, b) => getTsMs(b.timestamp) - getTsMs(a.timestamp));
       updateAlerts('jobs', temp.slice(0, 25));
-    }, err => {
-      console.warn("Jobs alerts onSnapshot error:", err);
-    });
-
-    db.collection("startup_posts").onSnapshot(s => {
-      let temp = [];
-      s.forEach(d => {
-        const data = d.data() || {};
-        temp.push({ ...data, id: d.id, source: 'startups', alertContent: data.title || data.text || data.article || '', alertName: data.newsSource || data.sourceName || 'Startup', timestamp: data.createdAt });
-      });
+    } else if (source === 'startups') {
+      const temp = rawItems.map(data => ({
+        ...data,
+        id: data.id,
+        source: 'startups',
+        alertContent: data.title || data.text || data.article || '',
+        alertName: data.newsSource || data.sourceName || 'Startup',
+        timestamp: data.createdAt
+      }));
       temp.sort((a, b) => getTsMs(b.timestamp) - getTsMs(a.timestamp));
       updateAlerts('startups', temp.slice(0, 20));
-    }, err => {
-      console.warn("Startup alerts onSnapshot error:", err);
-    });
+    }
+  };
+
+  function loadAllAlerts() {
+    // Alerts are fed directly from the primary Home, Jobs, Community, and Startups listeners
+    // via window.pushAlertsFromSource() — zero duplicate Firestore listeners (~50% fewer daily reads).
+    if (Array.isArray(window._communityDiscussions) && window._communityDiscussions.length) {
+      window.pushAlertsFromSource('community', window._communityDiscussions);
+    }
+    if (Array.isArray(window.allStartupPosts) && window.allStartupPosts.length) {
+      window.pushAlertsFromSource('startups', window.allStartupPosts);
+    }
   }
 
   function updatePostDOM(post) {
@@ -8143,6 +8145,7 @@ html.dark #iframe-community .community-shell-card .comment-item {
       });
       rawHomeDocs = list;
       rawHomeDocsLoaded = true;
+      if (typeof window.pushAlertsFromSource === 'function') window.pushAlertsFromSource('home', list);
       rebuildHomeFeed();
     }, err => {
       console.warn("home_posts onSnapshot error:", err);
@@ -8161,9 +8164,11 @@ html.dark #iframe-community .community-shell-card .comment-item {
         });
         approvedJobsMap = nextMap;
         approvedJobsLoaded = true;
+        const jobListArr = Array.from(nextMap.values());
         if (!window._allJobs || !window._allJobs.length) {
-          window._allJobs = Array.from(nextMap.values());
+          window._allJobs = jobListArr;
         }
+        if (typeof window.pushAlertsFromSource === 'function') window.pushAlertsFromSource('jobs', jobListArr);
         rebuildHomeFeed();
       }, err => {
         console.warn("Approved jobs home merge listener error:", err);
@@ -8443,6 +8448,24 @@ html.dark #iframe-community .community-shell-card .comment-item {
       return { ok: false, error: `Image must be ${maxMb} MB or smaller.` };
     }
     return { ok: true };
+  };
+
+  window.withFirestoreTimeout = function(promise, ms = 12000) {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => {
+        const err = new Error('Database request timed out (server busy or daily quota reached). Please try again in a moment.');
+        err.code = 'timeout';
+        reject(err);
+      }, ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timerId));
+  };
+
+  window.isFirestoreQuotaOrTimeoutErr = function(err) {
+    const code = String((err && err.code) || '').toLowerCase();
+    const msg = String((err && err.message) || '').toLowerCase();
+    return code.includes('resource-exhausted') || code.includes('timeout') || code.includes('unavailable') || msg.includes('quota') || msg.includes('timed out');
   };
 
   const _rateLimitMap = {};
@@ -11045,6 +11068,7 @@ function showHomeOrAlerts(hash, isPostRoute = false, targetPostId = null) {
             discussions = nextDiscussions;
             window._communityDiscussions = discussions;
             discussionsLoaded = true;
+            if (typeof window.pushAlertsFromSource === 'function') window.pushAlertsFromSource('community', discussions);
             try {
                 sessionStorage.setItem('spredone_cache_discussions_v2', JSON.stringify(discussions.slice(0, ps)));
             } catch (e) {}
@@ -13020,6 +13044,7 @@ if (document.readyState === 'loading') {
       if (Array.isArray(parsedStartups) && parsedStartups.length) {
         allPosts = parsedStartups;
         window.allStartupPosts = allPosts;
+      if (typeof window.pushAlertsFromSource === 'function') window.pushAlertsFromSource('startups', allPosts);
         lastRenderedStartupsTopIds = allPosts.slice(0, window.SPRED_PAGE_SIZE || 12).map(p => p.id).join(',');
         renderStartupPostsDOM(allPosts);
         updateNotifications();
@@ -13047,6 +13072,7 @@ if (document.readyState === 'loading') {
         }));
       }
       window.allStartupPosts = allPosts;
+      if (typeof window.pushAlertsFromSource === 'function') window.pushAlertsFromSource('startups', allPosts);
       allPosts.sort((a, b) => {
         const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
         const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -13811,9 +13837,7 @@ function applyFilters() {
     }
   }
 
-  seedSamplePosts()
-    .catch(err => console.error("Error seeding posts:", err))
-    .finally(() => loadPosts());
+  loadPosts();
 
 })();
 
@@ -14595,7 +14619,7 @@ function applyFilters() {
         email: cleanEmail,
         createdAt: nowIso
       });
-      await batch.commit();
+      await window.withFirestoreTimeout(batch.commit(), 15000);
       
       // Save created community to local storage for creator access
       try {
@@ -14770,18 +14794,13 @@ function applyFilters() {
 
     try {
       const commRef = db.collection(COMM_COLLECTION).doc(commId);
-      const snap = await commRef.get();
-      if (!snap.exists) {
-        showCommPinVerifyError('Community not found in database.');
-        return;
-      }
-      const commData = snap.data() || {};
+      const cachedComm = Array.isArray(allCommunities) ? allCommunities.find(c => c.id === commId) : null;
       const pinHash = await window.hashPinSha256Base64(enteredPin);
       const nonce = window.generatePinVerifyNonce();
       const nowIso = new Date().toISOString();
       const batch = db.batch();
 
-      // Server-enforced atomic PIN verification via _pin_verify/{nonce} (zero client bypass)
+      // Server-enforced atomic PIN verification via _pin_verify/{nonce} (zero redundant read, never hangs)
       if (pendingCommunityAction.actionType === 'images') {
         const updateData = {
           ...(pendingCommunityAction.actionPayload || {}),
@@ -14795,7 +14814,7 @@ function applyFilters() {
           createdAt: nowIso
         });
         batch.update(commRef, updateData);
-        await batch.commit();
+        await window.withFirestoreTimeout(batch.commit(), 12000);
         window.resetPinAttemptFailure('comm_' + commId);
         showToast('Community cover & DP updated successfully!');
         window.closeCommPinVerifyModal();
@@ -14809,6 +14828,11 @@ function applyFilters() {
           _verifyNonce: nonce
         };
         const isEvent = newPost.hasEventCard === true;
+        let currentEvents = Number(cachedComm && cachedComm.eventCount) || 0;
+        if (isEvent && !cachedComm) {
+          const snap = await window.withFirestoreTimeout(commRef.get(), 8000);
+          if (snap.exists) currentEvents = Number((snap.data() || {}).eventCount) || 0;
+        }
         batch.set(commRef.collection('_pin_verify').doc(nonce), {
           pinHash,
           action: 'create_post',
@@ -14817,16 +14841,16 @@ function applyFilters() {
         });
         batch.set(postRef, newPost);
         if (isEvent) {
-          const currentEvents = Number(commData.eventCount) || 0;
           batch.update(commRef, {
             eventCount: currentEvents + 1,
             updatedAt: nowIso,
             _verifyNonce: nonce
           });
         }
-        await batch.commit();
+        await window.withFirestoreTimeout(batch.commit(), 12000);
         window.resetPinAttemptFailure('comm_' + commId);
         allCommunityPosts.unshift({ id: postRef.id, ...newPost });
+        if (isEvent && cachedComm) cachedComm.eventCount = currentEvents + 1;
         showToast(isEvent ? 'Event published to community!' : 'Update published to community!');
         window.closeCommPinVerifyModal();
         window.closeCommunityPostModal();
@@ -14834,7 +14858,9 @@ function applyFilters() {
       }
     } catch(err) {
       const code = String((err && err.code) || '').toLowerCase();
-      if (code.includes('permission-denied') || String((err && err.message) || '').toLowerCase().includes('permission')) {
+      if (window.isFirestoreQuotaOrTimeoutErr && window.isFirestoreQuotaOrTimeoutErr(err)) {
+        showCommPinVerifyError('Firebase daily free quota is temporarily reached or connection timed out. Please try again shortly.');
+      } else if (code.includes('permission-denied') || String((err && err.message) || '').toLowerCase().includes('permission')) {
         window.recordPinAttemptFailure('comm_' + commId);
         showCommPinVerifyError('Incorrect PIN. The entered PIN does not match this community.');
       } else {
@@ -16950,7 +16976,7 @@ function applyFilters() {
         _verifyNonce: nonce,
         updatedAt: nowIso
       });
-      await batch.commit();
+      await window.withFirestoreTimeout(batch.commit(), 12000);
       window.resetPinAttemptFailure('sj_' + startupId);
       inputEl.value = '';
       if (typeof window.showToast === 'function') window.showToast('Startup Logo (DP) updated!');
@@ -17009,7 +17035,7 @@ function applyFilters() {
         _verifyNonce: nonce,
         updatedAt: nowIso
       });
-      await batch.commit();
+      await window.withFirestoreTimeout(batch.commit(), 12000);
       window.resetPinAttemptFailure('sj_' + startupId);
       inputEl.value = '';
       if (typeof window.showToast === 'function') window.showToast('Startup Cover Picture updated!');
@@ -17104,7 +17130,7 @@ function applyFilters() {
         email,
         createdAt: nowIso
       });
-      await batch.commit();
+      await window.withFirestoreTimeout(batch.commit(), 15000);
       // Store handle reference only (NEVER store raw PIN locally)
       saveJourneyUser(founderHandle);
 
@@ -17243,11 +17269,7 @@ function applyFilters() {
     if (btn) { btn.disabled = true; btn.textContent = 'Publishing...'; }
     try {
       const sjRef = db.collection(SJ_COLLECTION).doc(startupId);
-      const liveSnap = await sjRef.get();
-      if (!liveSnap.exists) return showErr('Startup profile not found.');
-      const liveData = liveSnap.data() || {};
-
-      const founderHandle = cleanHandle(liveData.founderHandle || s.founderHandle || 'founder');
+      const founderHandle = cleanHandle(s.founderHandle || 'founder');
 
       // Fallback: guarantee selected Post Photo is compressed before saving to Firestore
       const postImgEl = document.getElementById('sjPostImgInput');
@@ -17263,7 +17285,7 @@ function applyFilters() {
       const postPayload = {
         startupId: startupId,
         startupName: s.name,
-        startupLogo: liveData.logo || s.logo || '',
+        startupLogo: s.logo || '',
         startupLocation: s.location || '',
         startupStage: s.stage || '',
         founderHandle: founderHandle,
@@ -17289,11 +17311,11 @@ function applyFilters() {
       });
       batch.set(postRef, postPayload);
       batch.update(sjRef, {
-        updatesCount: (Number(liveData.updatesCount) || 0) + 1,
+        updatesCount: (Number(s.updatesCount) || 0) + 1,
         updatedAt: nowIso,
         _verifyNonce: nonce
       });
-      await batch.commit();
+      await window.withFirestoreTimeout(batch.commit(), 12000);
       window.resetPinAttemptFailure('sj_' + startupId);
       saveJourneyUser(founderHandle);
 
@@ -17303,7 +17325,9 @@ function applyFilters() {
       if (typeof window.showToast === 'function') window.showToast('Update published to Startup Journey, Startups & Homepage!');
     } catch (err) {
       const code = String((err && err.code) || '').toLowerCase();
-      if (code.includes('permission-denied') || String((err && err.message) || '').toLowerCase().includes('permission')) {
+      if (window.isFirestoreQuotaOrTimeoutErr && window.isFirestoreQuotaOrTimeoutErr(err)) {
+        showErr('Firebase daily free quota is temporarily reached or connection timed out. Please try again shortly.');
+      } else if (code.includes('permission-denied') || String((err && err.message) || '').toLowerCase().includes('permission')) {
         window.recordPinAttemptFailure('sj_' + startupId);
         showErr('Incorrect Founder PIN. If you forgot your PIN, click "Forgot PIN? Contact Spread One" below.');
       } else {
